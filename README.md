@@ -24,11 +24,13 @@ nanolm/
 │   ├── data/                   # corpus pipeline
 │   │   ├── document.py         # Document record ↔ gzipped JSONL (the standard format)
 │   │   ├── fetch.py            # cached downloads into data/raw/downloads/
+│   │   ├── scrape.py           # polite crawler + main-text extraction for any docs site (CLI)
 │   │   ├── sources/            # one collector per source, registered in sources/__init__.py
 │   │   │   ├── mitre.py        #   ATT&CK, CAPEC, CWE
 │   │   │   ├── cve.py          #   CVE List (cvelistV5)
 │   │   │   ├── github_docs.py  #   OWASP Cheat Sheets, Sigma rules, Anthropic crypto-notes
-│   │   │   └── web.py          #   Primus-FineWeb (security web), FineWeb-Edu (general English)
+│   │   │   ├── web.py          #   Primus-FineWeb (security web), FineWeb-Edu (general English)
+│   │   │   └── networking.py   #   held out: RFCs, Cloudflare DNS docs, Wireshark docs
 │   │   ├── collect.py          # step 1: sources → data/raw/
 │   │   ├── clean.py            # step 2: normalise, filter, dedup, train/val split → data/clean/
 │   │   └── shard.py            # step 5: tokenize → data/tokens/*.bin (uint16)
@@ -38,7 +40,7 @@ nanolm/
 │   │   └── evaluate.py         # step 4: compare with GPT-2 / GPT-4o → reports/tokenizer_eval.md
 │   └── models/                 # phase 2 (model architecture)
 ├── tests/                      # pytest suite (no network needed)
-├── artifacts/tokenizer/        # trained tokenizer (ranks.tiktoken, config.json)
+├── artifacts/tokenizer/        # trained tokenizer (ranks.tiktoken, config.json) 
 └── data/                       # downloaded and derived corpora (git-ignored, ~22 GB with Primus)
 ```
 
@@ -80,6 +82,22 @@ make -C nanolm collect SOURCES=fineweb_edu MAX_MB=50 # small web sample for a qu
 ```
 Sources: `attack`, `capec`, `cwe`, `owasp`, `sigma`, `crypto_notes`, `cve`, `primus`, `fineweb_edu`.
 
+### Held-out networking sources and scraping any site
+Networking text is collected but kept **out of the current training mix**, so later experiments can
+add it and measure the effect of data mixing:
+```bash
+make -C nanolm collect-extra   # RFCs (rsync), Cloudflare DNS docs, Wireshark docs → data/raw/
+```
+`clean-data`, `train-tokenizer` and `shard` ignore these until they are moved into `SOURCES`.
+
+To scrape any documentation site into the same record format:
+```bash
+make -C nanolm scrape URL=https://www.wireshark.org/docs/man-pages/ NAME=wireshark_man MAX_PAGES=200
+```
+The crawler stays under the seed URL's directory, obeys robots.txt and waits between requests. It caches
+every page in `data/raw/downloads/scrape/`, so a re-run never downloads a page twice. Set the licence
+with `python -m nanolm.data.scrape ... --license "..."` and check the site's terms before training on it.
+
 ### Gated dataset: Primus-FineWeb
 The security web text (Primus-FineWeb) needs a Hugging Face account:
 1. Accept the terms on the [dataset page](https://huggingface.co/datasets/trendmicro-ailab/Primus-FineWeb).
@@ -117,6 +135,9 @@ tokens = np.memmap("data/tokens/train_000.bin", dtype=np.uint16, mode="r")  # do
 | SigmaHQ rules | Detection Rule License 1.1 |
 | Anthropic crypto-notes (Markdown, pinned commit) | MIT or CC0 1.0 |
 | Primus-FineWeb, FineWeb-Edu | ODC-By 1.0 |
+| *Held out:* RFCs | IETF Trust (BCP 78); code components BSD |
+| *Held out:* Cloudflare docs (`dns`, `1.1.1.1`, pinned commit) | CC BY 4.0 |
+| *Held out:* Wireshark documentation | GPL-2.0 |
 
 Each document keeps its source URL and licence in the corpus. Per-source counts are in [reports/data_stats.md](reports/data_stats.md).
 

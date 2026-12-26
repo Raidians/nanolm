@@ -1,15 +1,18 @@
 """Data pipeline tests: record format, cleaning rules and rendering (no network)."""
 
+import urllib.robotparser
 import xml.etree.ElementTree as ET
 
 import numpy as np
 import pytest
 
+from nanolm.data import scrape
 from nanolm.data.clean import keep, normalize, split_of
 from nanolm.data.document import Document, read_jsonl, text_id, write_jsonl
 from nanolm.data.shard import encode_batch
 from nanolm.data.sources.cve import render
 from nanolm.data.sources.mitre import _tidy, clean_markup, xml_text
+from nanolm.data.sources.networking import strip_mdx, strip_pagination
 from nanolm.tokenizers.bpe import NUM_SPECIAL_TOKENS, BPETokenizer
 
 
@@ -136,3 +139,77 @@ def test_shard_encoding_roundtrip():
     assert tokens.dtype == np.uint16 and tokens[0] == tok.bos_id
     docs = [tok.decode(part) for part in np.split(tokens, np.where(tokens == tok.bos_id)[0])[1:] if len(part)]
     assert [d.removeprefix("<|bos|>") for d in docs] == texts
+
+
+def test_page_links_and_scope():
+    """Links become absolute and canonical (no fragment/query); scope keeps prefix matches, drops binaries."""
+    html = (
+        '<a href="b.html#s2">B</a> <a href="/docs/c.html?x=1">C</a> <a href="b.html">dup</a> <a href="mailto:x@y">m</a>'
+    )
+    links = scrape.page_links(html, "https://ex.org/docs/a.html")
+    assert links == ["https://ex.org/docs/b.html", "https://ex.org/docs/c.html"]
+    include = ["https://ex.org/docs/"]
+    assert scrape.in_scope("https://ex.org/docs/b.html", include)
+    assert not scrape.in_scope("https://ex.org/blog/b.html", include)
+    assert not scrape.in_scope("https://ex.org/docs/guide.pdf", include)
+    assert not scrape.in_scope("https://ex.org/docs/old/b.html", include, exclude=[r"/old/"])
+
+
+def test_crawl_obeys_robots_scope_and_limits(monkeypatch):
+    """The crawl visits each in-scope page once, skips robots-disallowed and out-of-scope pages, stops at max."""
+    site = {
+        "https://ex.org/docs/": '<a href="a.html">a</a> <a href="private/p.html">p</a> <a href="/blog/x">x</a>',
+        "https://ex.org/docs/a.html": '<a href="/docs/">home</a> <a href="b.html">b</a>',
+        "https://ex.org/docs/b.html": "<p>b</p>",
+        "https://ex.org/docs/private/p.html": "<p>secret</p>",
+    }
+    requested = []
+
+    def fake_download(url):
+        requested.append(url)
+        return site.get(url)
+
+    def fake_robots(host):
+        rp = urllib.robotparser.RobotFileParser()
+        rp.parse(["User-agent: *", "Disallow: /docs/private/"])
+        return rp
+
+    monkeypatch.setattr(scrape, "_download", fake_download)
+    monkeypatch.setattr(scrape, "_robots", fake_robots)
+    pages = [url for url, _ in scrape.crawl(["https://ex.org/docs/"], ["https://ex.org/docs/"], delay=0)]
+    assert pages == ["https://ex.org/docs/", "https://ex.org/docs/a.html", "https://ex.org/docs/b.html"]
+    assert len(requested) == len(set(requested))  # nothing fetched twice
+    assert len(list(scrape.crawl(["https://ex.org/docs/"], ["https://ex.org/docs/"], max_pages=2, delay=0))) == 2
+
+    monkeypatch.setattr(scrape, "_download", lambda url: None)  # network down: fail loudly, write nothing
+    with pytest.raises(RuntimeError):
+        list(scrape.crawl(["https://ex.org/docs/"], ["https://ex.org/docs/"], delay=0))
+
+
+def test_strip_pagination_removes_rfc_page_furniture():
+    """Footers, form feeds and headers (modern and early styles) go; the body text stays."""
+    modern = (
+        "Abstract\n\n   BGP is a routing protocol.\n\n\n\nRekhter, et al.   Standards Track   [Page 1]\n"
+        "\f\nRFC 4271                         BGP-4                     January 2006\n\n\n"
+        "1.  Introduction\n"
+    )
+    assert strip_pagination(modern) == "Abstract\n\n   BGP is a routing protocol.\n\n1.  Introduction"
+    early = (
+        "Body one.\n\n[Page 2]                                   Postel\n"
+        "\fSeptember 1981\n         Internet Protocol\n\nBody two."
+    )
+    assert strip_pagination(early) == "Body one.\n\nBody two."
+    assert strip_pagination("\ufeffNo pages here.") == "No pages here."
+
+
+def test_strip_mdx_keeps_prose_drops_components():
+    """Front-matter gives the title; imports, JSX tags and comments go; prose and code stay."""
+    mdx = (
+        '---\ntitle: "DNS records"\nsidebar:\n  order: 2\n---\n\n'
+        'import { Plan, Details } from "~/components";\n\n<Plan type="all" />\n\n'
+        "{/* internal note */}\nA record maps a name to an IPv4 address.\n\n"
+        '<Details header="Example">\n\n```txt\nexample.com. 300 IN A 192.0.2.1\n```\n\n</Details>\n'
+    )
+    title, text = strip_mdx(mdx)
+    assert title == "DNS records"
+    assert text == "A record maps a name to an IPv4 address.\n\n```txt\nexample.com. 300 IN A 192.0.2.1\n```"

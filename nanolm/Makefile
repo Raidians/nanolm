@@ -1,7 +1,8 @@
 # nanolm commands. Run from the repo root with `make -C nanolm <target>`, or from inside nanolm/ with `make <target>`.
 # Every recipe runs from the repo root, because the pipeline reads and writes data/, artifacts/ and reports/ there.
 
-ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
+SELF := $(abspath $(lastword $(MAKEFILE_LIST)))  # this file; read before any -include changes the list
+ROOT := $(abspath $(dir $(SELF))/..)
 RUN  := cd $(ROOT) && uv run
 unexport VIRTUAL_ENV  # silence uv's warning when another virtualenv (e.g. pyenv) is active
 
@@ -14,11 +15,11 @@ endif
 SOURCES ?= all   # e.g. make collect SOURCES=cve,sigma
 MAX_MB  ?=       # text budget per web source, e.g. make collect SOURCES=fineweb_edu MAX_MB=50
 
-.PHONY: help install test lint format check collect collect-primus clean-data train-tokenizer \
+.PHONY: help install test lint format check collect collect-extra scrape collect-primus clean-data train-tokenizer \
         eval-tokenizer shard tokenizer phase1 clean-tokens
 
 help:  ## list targets
-	@grep -E '^[a-z0-9-]+:.*## ' $(lastword $(MAKEFILE_LIST)) | awk -F':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
+	@grep -E '^[a-z0-9-]+:.*## ' $(SELF) | awk -F':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
 
 # --- development -------------------------------------------------------------
 install:  ## install dependencies (incl. dev) from uv.lock
@@ -40,6 +41,12 @@ check: lint test  ## lint + tests
 # --- phase 1 pipeline (run in this order) --------------------------------------
 collect:  ## 1. download + render sources into data/raw/ (SOURCES=..., MAX_MB=...)
 	$(RUN) python -u -m nanolm.data.collect --sources $(strip $(SOURCES)) $(if $(strip $(MAX_MB)),--max-mb $(strip $(MAX_MB)))
+
+collect-extra:  ## collect the held-out networking sources (RFCs, Cloudflare DNS docs, Wireshark docs)
+	$(RUN) python -u -m nanolm.data.collect --sources extra
+
+scrape:  ## scrape any site into data/raw/NAME.jsonl.gz (URL=... NAME=... [MAX_PAGES=1000])
+	$(RUN) python -u -m nanolm.data.scrape $(URL) --name $(NAME) --max-pages $(or $(MAX_PAGES),1000)
 
 collect-primus:  ## collect all of the gated Primus-FineWeb set (needs HF_TOKEN in .env.dev + accepted terms)
 	$(RUN) python -u -m nanolm.data.collect --sources primus
